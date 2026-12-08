@@ -65,8 +65,6 @@ SCRUB_VARS=(
   GOOGLE_CLOUD_LOCATION
   GOOGLE_GENAI_USE_VERTEXAI
   VERTEX_API_KEY
-  EXTERNAL_REVIEW_AGY_TEST_MODE
-  EXTERNAL_REVIEW_AGY_TEST_INLINE_CAP_BYTES
 )
 SCRUB=(env)
 for _v in "${SCRUB_VARS[@]}"; do SCRUB+=(-u "$_v"); done
@@ -138,10 +136,6 @@ case "$WEB_SEARCH" in
     exit 2
     ;;
 esac
-
-test_harness_enabled() {
-  [ "${EXTERNAL_REVIEW_AGY_TEST_MODE:-}" = "1" ] && [ -n "${FAKE_AGY_RECORD_DIR:-}" ]
-}
 
 case "$WATCHDOG_SECONDS" in
   ''|*[!0-9]*|0|0*)
@@ -447,9 +441,6 @@ fi
 
 # ---- Prompt delivery & read-only sterility settings -------------------------
 INLINE_CAP_BYTES=100000
-if test_harness_enabled && [ -n "${EXTERNAL_REVIEW_AGY_TEST_INLINE_CAP_BYTES:-}" ]; then
-  INLINE_CAP_BYTES="$EXTERNAL_REVIEW_AGY_TEST_INLINE_CAP_BYTES"
-fi
 PROMPT_BYTES="$(wc -c < "$PROMPT" | tr -d '[:space:]')"
 STAGED_DIR=""
 TOOL_BOUNDARY_NOTE="[Wrapper tool boundary: read-only read_file is restricted strictly to declared --repo roots; shell/command, write, and MCP tools are denied. Do not run shell/git commands or read files outside declared roots.]"

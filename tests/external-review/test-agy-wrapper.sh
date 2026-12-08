@@ -182,12 +182,11 @@ assert "read_url(*)" not in s["permissions"]["deny"]
 assert {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"}.issubset(set(s["permissions"]["deny"]))
 PY
 
-# 6. Large prompt staging
+# 6. Large prompt staging (> 100 KB inline cap, no test-only env seam)
 REC="$TMP_DIR/rec-stage"
 mkdir -p "$REC"
-python3 -I -B -c 'import sys; open(sys.argv[1], "w").write("A" * 600)' "$TMP_DIR/big.md"
-EXTERNAL_REVIEW_AGY_TEST_MODE=1 EXTERNAL_REVIEW_AGY_TEST_INLINE_CAP_BYTES=100 \
-  FAKE_AGY_RECORD_DIR="$REC" PATH="$TMP_DIR:$PATH" \
+python3 -I -B -c 'import sys; open(sys.argv[1], "w").write("A" * 105000)' "$TMP_DIR/big.md"
+FAKE_AGY_RECORD_DIR="$REC" PATH="$TMP_DIR:$PATH" \
   "$WRAPPER" \
     --prompt "$TMP_DIR/big.md" --schema "$REAL_SCHEMA" \
     --findings "$TMP_DIR/s.findings.json" --log "$TMP_DIR/s.log" >/dev/null 2>&1

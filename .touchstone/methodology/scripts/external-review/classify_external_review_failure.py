@@ -335,7 +335,7 @@ def classify(payload: dict[str, Any]) -> dict[str, Any]:
     exit_code = _int_or_none(payload.get("exit_code"))
     prompt_exports = _derive_prompt_exports(payload, read_root_flag)
     wrapper_err = _text(payload.get("wrapper_stderr"))
-    combined = _text(payload.get("wrapper_stderr"), payload.get("stderr"), payload.get("log_excerpt"))
+    child_text = _text(payload.get("stderr"), payload.get("log_excerpt"))
 
     result: dict[str, Any] = {
         "classification": "unclassified_external_review_failure",
@@ -452,7 +452,7 @@ def classify(payload: dict[str, Any]) -> dict[str, Any]:
             if (
                 envelope is None
                 and "no parseable result envelope" in wrapper_err
-                and any(sig in combined for sig in LOCAL_INIT_SIGNATURES)
+                and any(sig in child_text for sig in LOCAL_INIT_SIGNATURES)
             ):
                 result.update(
                     {
@@ -528,7 +528,7 @@ def classify(payload: dict[str, Any]) -> dict[str, Any]:
             if (
                 envelope is None
                 and "no parseable result envelope" in wrapper_err
-                and any(sig in combined for sig in LOCAL_INIT_SIGNATURES)
+                and any(sig in child_text for sig in LOCAL_INIT_SIGNATURES)
             ):
                 result.update(
                     {
@@ -600,7 +600,7 @@ def classify(payload: dict[str, Any]) -> dict[str, Any]:
                         )
                     except OSError:
                         raw_log = ""
-                codex_init_text = _text(combined, raw_log)
+                codex_init_text = _text(child_text, raw_log)
                 if any(sig in codex_init_text for sig in LOCAL_INIT_SIGNATURES):
                     result.update(
                         {

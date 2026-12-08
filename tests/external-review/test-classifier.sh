@@ -194,6 +194,9 @@ assert_json_field "$claude_not_init_env" 'data["classification"] == "unclassifie
 # (b) no envelope, but marker appears only in child stderr (not wrapper_stderr)
 claude_not_init_stream="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY","stderr":"no parseable result envelope permission"}' | run_case)"
 assert_json_field "$claude_not_init_stream" 'data["classification"] == "unclassified_external_review_failure"' || fail "Claude child-stderr marker misclassified as local_init"
+# (c) realistic wrapper_stderr trailer containing "sandbox"/"permission" in path must NOT satisfy LOCAL_INIT_SIGNATURES
+claude_not_init_path="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY (no parseable result envelope)\nexternal-review-claude: UNHEALTHY -- inspect /code/sandbox-permissions/r1-log.json, /code/sandbox-permissions/r1-log.json.stderr, and /code/sandbox-permissions/r1-wrapper.stderr to classify retry-vs-skip","stderr":"transient network reset"}' | run_case)"
+assert_json_field "$claude_not_init_path" 'data["classification"] == "unclassified_external_review_failure"' || fail "path token in Claude wrapper_stderr falsely triggered local_init"
 
 # --- Uniform model-family-aware routing guard across codex, claude, and agy ---
 wrong_codex="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-codex.sh","exit_code":1}' | run_case)"
@@ -251,6 +254,8 @@ agy_not_init_env="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":
 assert_json_field "$agy_not_init_env" 'data["classification"] == "unclassified_external_review_failure"' || fail "parseable agy envelope misclassified as local_init"
 agy_not_init_stream="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"wrapper_stderr":"external-review-agy: UNHEALTHY","stderr":"no parseable result envelope operation not permitted"}' | run_case)"
 assert_json_field "$agy_not_init_stream" 'data["classification"] == "unclassified_external_review_failure"' || fail "agy child-stderr marker misclassified as local_init"
+agy_not_init_path="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"wrapper_stderr":"external-review-agy: UNHEALTHY (no parseable result envelope)\nexternal-review-agy: UNHEALTHY -- inspect /code/sandbox-topic/r1-log.json to classify retry-vs-skip","stderr":"connection dropped"}' | run_case)"
+assert_json_field "$agy_not_init_path" 'data["classification"] == "unclassified_external_review_failure"' || fail "path token in agy wrapper_stderr falsely triggered local_init"
 
 # --- Forward Codex (external-review-codex.sh) generic failure taxonomy (NO Daybreak) ---
 codex3="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":3}' | run_case)"
@@ -290,6 +295,9 @@ assert_json_field "$codex_init_log" 'data["classification"] == "forward_wrapper_
 # Negative: when JSONL events exist, words like "sandbox" in agent prose must NOT trigger local_init_failure
 codex_not_init="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"result_events":[{"type":"item.completed","item":{"text":"checked sandbox permission"}}],"log_excerpt":"sandbox permission"}' | run_case)"
 assert_json_field "$codex_not_init" 'data["classification"] == "unclassified_external_review_failure"' || fail "JSONL events with sandbox prose misclassified as local_init"
+# Negative: path token in Codex wrapper_stderr trailer must NOT trigger local_init_failure
+codex_not_init_path="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"wrapper_stderr":"external-review-codex: UNHEALTHY -- inspect /code/sandbox-topic/r1-log.json to classify retry-vs-skip","stderr":"stream dropped"}' | run_case)"
+assert_json_field "$codex_not_init_path" 'data["classification"] == "unclassified_external_review_failure"' || fail "path token in Codex wrapper_stderr falsely triggered local_init"
 
 # --- General safety invariants & malformed stdin ---
 unclassified="$(printf '%s\n' '{}' | run_case)"

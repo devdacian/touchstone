@@ -83,7 +83,7 @@ Verify consult claims against ground truth and record the delta — never rubber
 ### 5. Draft a Plan File & Run Plan Review (Large Tier)
 Verify the **consult-evidence gate** (`references/recovery-and-checkpoints.md`) before entering the first review loop of any covered skill/methodology change (Step 5 for planned changes, Step 7 for planning-skipped changes); missing evidence sends you back to Step 3.
 
-Write the plan at `.touchstone/plans/<topic>-plan.md` at the **design layer** (goal, confirmed/deferred premises, file set, seams, named targets — not brittle line-by-line citation tables), including `## Consult evidence`. Mutate the file in place across rounds; never re-emit the full plan in chat. Keep the plan live through Step 7 and delete it only at clean Step-7 close-out.
+Write the plan at `.touchstone/plans/<topic>-plan.md` at the **design layer** (goal, confirmed/deferred premises, file set, seams, named targets — not brittle line-by-line citation tables), including `## Consult evidence`. Mutate the file in place across rounds; never re-emit the full plan in chat. Keep the plan live through Step 7 and delete it only via the same-session self-clean in `references/recovery-and-checkpoints.md` (after `CLOSE-OUT: completed` and the deliverable commit).
 
 ### 6. Implement & Run Deterministic Checks
 Apply the approved approach, run all applicable tests/lints, and execute every deferred premise's named implementation-time check.
@@ -169,7 +169,7 @@ All shell wrappers live under `.touchstone/methodology/scripts/external-review/`
 
 - **Output-directory precondition:** Create `.touchstone/ext-review/<topic>/` before writing any external prompt or invoking any wrapper (missing parent directories exit `2`).
 - **Web-search policy:** Wrappers default fail-closed (`--web-search off`). Pass `--web-search on` for consults and review rounds where load-bearing external premises may need current docs; turn off once resolved.
-- **Graceful degradation:** Run `python3 -I -B .touchstone/methodology/scripts/external-review/classify_external_review_failure.py` on unhealthy rounds (`allow_unsandboxed_retry` is always `false`). Check **non-retryable** classes first (skip-and-proceed with logged notice) — except Claude's post-preflight zero-usage-401 (`reverse_wrapper_post_preflight_auth_transient`, smoke-gated single retry in `references/runtime-codex.md`) — then **retryable** classes (2–3 bounded retries, then skip-and-proceed).
+- **Graceful degradation:** Run `python3 -I -B .touchstone/methodology/scripts/external-review/classify_external_review_failure.py` on unhealthy rounds (`allow_unsandboxed_retry` is always `false`). Check **non-retryable** classes first (skip-and-proceed with logged notice) — except Claude's post-preflight zero-usage-401 (`reverse_wrapper_post_preflight_auth_transient`, smoke-gated single retry in `references/runtime-codex.md`) — then **retryable** classes (2–3 bounded retries, then skip-and-proceed). Treat `unclassified_external_review_failure` as non-retryable: log the notice and proceed internal-only.
 
 ## Versioning (Release Step Only)
 
