@@ -1,89 +1,56 @@
 #!/usr/bin/env bash
-# external-review-codex.sh — deterministic wrapper for the FORWARD external cross-model
-# review (Claude Code orchestrator -> `codex exec` / GPT reviewer).
+# external-review-codex.sh — deterministic wrapper for the Codex / GPT external
+# cross-model reviewer (Claude Code / Gemini-or-Claude agy orchestrator ->
+# `codex exec` / GPT reviewer).
 #
-# This is half of Touchstone's external-review arm. Its sibling
-# external-review-claude.sh runs the REVERSE path (Codex orchestrator ->
-# headless `claude -p` / Claude reviewer). Pick the wrapper whose REVIEWER is a
-# DIFFERENT model family from your orchestrator — that cross-family difference
-# is the whole point.
-#
-# Naming convention: external-review-<reviewer>.sh, where <reviewer> is the CLI
-# this wrapper invokes (codex, claude, …). The basename without `.sh` is also the
-# stderr marker prefix (this wrapper emits `external-review-codex:`; the sibling
-# emits `external-review-claude:`). A new reviewer CLI gets its own
-# external-review-<cli>.sh. The selection rule reduces to: never use the wrapper
-# named after your OWN orchestrator family.
-#
-# This wrapper owns ONLY the deterministic invocation: flag assembly, the
-# sandbox/model pins, the OPENAI_API_KEY scrub, capture wiring, the per-round
-# watchdog, and the structural health check. It does NOT assemble prompts,
-# verify findings, dispose them, classify errors retry-vs-skip, or run the loop
-# — all of that judgment lives in the orchestrator (see TOUCHSTONE.md, and the
-# Claude-Code mechanism section in TOUCHSTONE-claude.md).
-#
-# Inputs:  a single assembled prompt-file (the orchestrator builds brief +
-#          inlined lens checklist + PRIOR ROUNDS DISPOSITION each round, and for
-#          an implementation review concatenates the git diff into that same
-#          file, because `codex exec` has only ONE stdin channel and no
-#          prompt-file flag), a JSON-schema file, and the review --cd repo.
-# Outputs: the findings-file (codex `-o`, the clean final structured message)
-#          and the json-log (the boolean `--json` event stream, which codex
-#          prints to stdout and this wrapper redirects to the log).
+# Sibling to external-review-claude.sh (Claude) and external-review-agy.sh
+# (Antigravity). Owns ONLY deterministic invocation: billing-route env scrub,
+# fail-closed ChatGPT-subscription preflight (`codex login status`), sterility
+# feature disables, model/effort pins, pre-touch collision checks, process-tree
+# watchdog, capture wiring, and structural JSONL + schema validation on
+# --findings. See TOUCHSTONE.md and references/runtime-claude.md.
 #
 # Exit codes:
-#   0 — HEALTHY round: a turn.completed event is present AND no turn.failed
-#       event and no error event other than a Codex `Reconnecting...` transport
-#       notice is present. The findings-file is ready to parse.
-#   1 — UNHEALTHY round: no turn.completed, or a failure event is present
-#       (includes the codex-binary-missing / launch-failure case, which lands
-#       in the log). The orchestrator reads the json-log to classify
-#       retry-vs-skip (see TOUCHSTONE.md graceful-degradation posture).
-#   2 — usage / config error (missing arg, unreadable prompt/schema, bad --cd).
-#
-# The shell/pipe exit code of `codex exec` is NEVER trusted — an in-band error
-# event can ride with a 0 exit. The structural health check below is the
-# authoritative round verdict.
+#   0 — HEALTHY round: turn.completed present, no turn.failed or non-reconnect
+#       error event, AND --findings validates against --schema.
+#   1 — UNHEALTHY round: missing turn.completed, provider failure event,
+#       watchdog timeout, or empty/invalid findings.
+#   2 — usage / config error (missing arg, unreadable/unsupported schema, bad
+#       --cd, path collision, unwritable output).
+#   3 — AUTH/BILLING preflight FAILED (fail-closed, no inference spend): codex
+#       binary unavailable or not logged in using a ChatGPT subscription.
 
 set -uo pipefail
 
 usage() {
   cat >&2 <<'EOF'
 Usage: external-review-codex.sh --prompt <file> --schema <file> --findings <file> --log <file>
-                          --cd <repo>
-                          [--model <model>] [--effort <effort>]
-                          [--web-search <on|off>]
-                          [--watchdog-seconds <N>]
+                                --cd <repo>
+                                [--model <model>] [--effort <effort>]
+                                [--round <id>]
+                                [--web-search <on|off>]
+                                [--watchdog-seconds <N>]
+                                [--wrapper-stderr-log <file>]
+       external-review-codex.sh --check-auth [--wrapper-stderr-log <file>]
 
+  --check-auth    No-spend subscription auth check via `codex login status`.
+                  Exits 0 (AUTH OK), 3 (AUTH PREFLIGHT FAILED), or 2 (config).
   --prompt        Assembled reviewer prompt-file (piped on bare stdin).
   --schema        JSON-schema file passed to codex --output-schema.
   --findings      Output path for the structured final message (codex -o).
   --log           Output path for the JSONL event stream (redirected stdout).
-  --cd            REQUIRED. Repo the reviewer reads (no default — a forgotten
-                  --cd is a loud exit-2 config error).
+  --cd            REQUIRED. Repo directory the reviewer starts in.
   --model         Reviewer model pin (default: gpt-6.1-sol).
-  --effort        Reasoning effort (default: high — the field-validated level).
-  --web-search    Enable the Codex hosted web_search tool for this round:
-                  on|off (default: off). The off/default path passes
-                  -c web_search=disabled so the wrapper is fail-closed. Web-enabled
-                  rounds may run longer; avoid pairing with an overly tight
-                  focused-round watchdog.
-  --watchdog-seconds  Per-round wall-clock cap (default: 600). The wrapper
-                  SELF-ENFORCES it: on expiry the reviewer's whole process tree
-                  is reaped (TERM, 10s grace, then KILL). On a round that
-                  health-checks UNHEALTHY (typically the trip preceded
-                  turn.completed) the wrapper exits 1 and emits a WATCHDOG-TIMEOUT
-                  marker on stderr for the orchestrator's retry-vs-skip
-                  classification; on a round that health-checks HEALTHY despite
-                  the trip the kill was only cleanup (exit 0, WATCHDOG-CLEANUP
-                  marker). Pass 300 for a small/focused diff and 600 for a large
-                  one. Must be a positive integer.
+  --effort        Reasoning effort (default: high).
+  --round         OPTIONAL round id for USAGE / watchdog markers (default: unknown).
+  --web-search    Enable Codex hosted web_search: on|off (default: off).
+  --watchdog-seconds  Per-round wall-clock cap (default: 1800). Must be a positive integer.
+  --wrapper-stderr-log OPTIONAL durable copy of wrapper-owned stderr markers.
 EOF
 }
 
-# --cd is REQUIRED (no default). Defaulting empty + adding `cd` to the
-# required-arg check below fails LOUD on a forgotten --cd (exit 2) instead of
-# silently reviewing the wrong dir.
+SCRUB=(env -u OPENAI_API_KEY -u CODEX_API_KEY)
+
 CD_DIR=""
 MODEL="gpt-6.1-sol"
 EFFORT="high"
@@ -91,14 +58,20 @@ PROMPT=""
 SCHEMA=""
 FINDINGS=""
 LOG=""
-WATCHDOG_SECONDS="600"
+ROUND="unknown"
+WATCHDOG_SECONDS="1800"
 WEB_SEARCH="off"
+WRAPPER_STDERR_LOG=""
+CHECK_AUTH=0
+WRAPPER_LOG_READY=0
 
-# Guard a value-taking flag: $1 = flag name, $2 = remaining-arg count ($#).
-# Without this, a value-taking flag passed as the LAST token with no value
-# makes `shift 2` fail (count > $#, shifts nothing) under `set -uo pipefail`
-# (no `set -e`), so $# stays 1 and the while-loop spins forever. Fail fast to
-# the documented exit-2 config-error path instead.
+wrapper_log() {
+  printf '%s\n' "$*" >&2
+  if [ "${WRAPPER_LOG_READY:-0}" = "1" ] && [ -n "${WRAPPER_STDERR_LOG:-}" ]; then
+    { printf '%s\n' "$*" >> "$WRAPPER_STDERR_LOG"; } 2>/dev/null || true
+  fi
+}
+
 require_val() {
   if [ "$2" -lt 2 ]; then
     echo "error: $1 requires a value" >&2
@@ -108,22 +81,23 @@ require_val() {
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --prompt)   require_val "$1" "$#"; PROMPT="$2";   shift 2 ;;
-    --schema)   require_val "$1" "$#"; SCHEMA="$2";   shift 2 ;;
-    --findings) require_val "$1" "$#"; FINDINGS="$2"; shift 2 ;;
-    --log)      require_val "$1" "$#"; LOG="$2";      shift 2 ;;
-    --cd)       require_val "$1" "$#"; CD_DIR="$2";   shift 2 ;;
-    --model)    require_val "$1" "$#"; MODEL="$2";    shift 2 ;;
-    --effort)   require_val "$1" "$#"; EFFORT="$2";   shift 2 ;;
-    --web-search) require_val "$1" "$#"; WEB_SEARCH="$2"; shift 2 ;;
-    --watchdog-seconds) require_val "$1" "$#"; WATCHDOG_SECONDS="$2"; shift 2 ;;
-    -h|--help)  usage; exit 2 ;;
-    *) echo "error: unknown argument: $1" >&2; usage; exit 2 ;;
+    --prompt)             require_val "$1" "$#"; PROMPT="$2";             shift 2 ;;
+    --schema)             require_val "$1" "$#"; SCHEMA="$2";             shift 2 ;;
+    --findings)           require_val "$1" "$#"; FINDINGS="$2";           shift 2 ;;
+    --log)                require_val "$1" "$#"; LOG="$2";                shift 2 ;;
+    --cd)                 require_val "$1" "$#"; CD_DIR="$2";             shift 2 ;;
+    --model)              require_val "$1" "$#"; MODEL="$2";              shift 2 ;;
+    --effort)             require_val "$1" "$#"; EFFORT="$2";             shift 2 ;;
+    --round)              require_val "$1" "$#"; ROUND="$2";              shift 2 ;;
+    --web-search)         require_val "$1" "$#"; WEB_SEARCH="$2";         shift 2 ;;
+    --watchdog-seconds)   require_val "$1" "$#"; WATCHDOG_SECONDS="$2";   shift 2 ;;
+    --wrapper-stderr-log) require_val "$1" "$#"; WRAPPER_STDERR_LOG="$2"; shift 2 ;;
+    --check-auth)         CHECK_AUTH=1;                                   shift ;;
+    -h|--help)            usage; exit 2 ;;
+    *)                    echo "error: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
 done
 
-# Positive-integer validation. A typo'd bound must be a loud config error (exit
-# 2), never a silently-disabled watchdog.
 case "$WATCHDOG_SECONDS" in
   ''|*[!0-9]*|0|0*)
     echo "error: --watchdog-seconds must be a positive integer: $WATCHDOG_SECONDS" >&2
@@ -136,70 +110,158 @@ case "$WEB_SEARCH" in
   *) echo "error: --web-search must be 'on' or 'off': $WEB_SEARCH" >&2; exit 2 ;;
 esac
 
-for req in "prompt:$PROMPT" "schema:$SCHEMA" "findings:$FINDINGS" "log:$LOG" "cd:$CD_DIR"; do
-  name="${req%%:*}"
-  val="${req#*:}"
-  if [ -z "$val" ]; then
-    echo "error: missing required --$name" >&2
-    usage
-    exit 2
-  fi
-done
+abspath() {
+  local d b
+  d="$(dirname "$1")"
+  b="$(basename "$1")"
+  d="$(cd "$d" 2>/dev/null && pwd -P)" || return 1
+  printf '%s/%s\n' "$d" "$b"
+}
 
-{ [ -f "$PROMPT" ] && [ -r "$PROMPT" ]; } || { echo "error: prompt file not found or not readable: $PROMPT" >&2; exit 2; }
-{ [ -f "$SCHEMA" ] && [ -r "$SCHEMA" ]; } || { echo "error: schema file not found or not readable: $SCHEMA" >&2; exit 2; }
-[ -d "$CD_DIR" ] || { echo "error: --cd directory not found: $CD_DIR" >&2; exit 2; }
+same_path() {
+  local a b ak bk
+  a="$1"
+  b="$2"
+  ak="$(python3 -I -B -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$a")" || return 1
+  bk="$(python3 -I -B -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$b")" || return 1
+  [ "$ak" = "$bk" ] && return 0
+  { [ -e "$a" ] && [ -e "$b" ] && [ "$a" -ef "$b" ]; } && return 0
+  return 1
+}
 
-# Validate the OUTPUT parent dirs up front. Without this, an unwritable/missing
-# --log or --findings parent makes the codex stdout redirection fail, no log is
-# created, and the health check then reports UNHEALTHY (exit 1) — misrouting a
-# local config mistake into the orchestrator's retry-vs-skip degradation path.
-# A bad output path is a config error (exit 2), not a failed review round.
-LOG_DIR="$(dirname "$LOG")"
-{ [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; } || { echo "error: --log parent directory missing or not writable: $LOG_DIR" >&2; exit 2; }
-[ ! -d "$LOG" ] || { echo "error: --log points to a directory, not a file: $LOG" >&2; exit 2; }
-FINDINGS_DIR="$(dirname "$FINDINGS")"
-{ [ -d "$FINDINGS_DIR" ] && [ -w "$FINDINGS_DIR" ]; } || { echo "error: --findings parent directory missing or not writable: $FINDINGS_DIR" >&2; exit 2; }
-[ ! -d "$FINDINGS" ] || { echo "error: --findings points to a directory, not a file: $FINDINGS" >&2; exit 2; }
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
-# Reject path collisions BEFORE truncating any output. `-ef` compares by inode,
-# so it catches same-path, symlink, and hard-link aliasing. The inputs always
-# exist here (validated with -f above), so an input==output alias is caught even
-# when the output did not pre-exist (the shared path exists as the input). An
-# aliased output would otherwise let the fresh-output truncation below wipe a
-# validated input out from under codex.
-for in_path in "$PROMPT" "$SCHEMA"; do
-  for out_path in "$LOG" "$FINDINGS"; do
-    if [ "$in_path" -ef "$out_path" ]; then
-      echo "error: input and output paths must be distinct (collision: $in_path == $out_path)" >&2
+if [ "$CHECK_AUTH" -eq 1 ]; then
+  for req in "prompt:$PROMPT" "schema:$SCHEMA" "findings:$FINDINGS" "log:$LOG" "cd:$CD_DIR"; do
+    if [ -n "${req#*:}" ]; then
+      echo "error: --check-auth takes no review paths (got --${req%%:*})" >&2
       exit 2
     fi
   done
-done
+  if [ -n "$WRAPPER_STDERR_LOG" ]; then
+    WRAPPER_STDERR_LOG="$(abspath "$WRAPPER_STDERR_LOG")" || { echo "error: cannot resolve --wrapper-stderr-log parent dir" >&2; exit 2; }
+    WRAPPER_STDERR_DIR="$(dirname "$WRAPPER_STDERR_LOG")"
+    { [ -d "$WRAPPER_STDERR_DIR" ] && [ -w "$WRAPPER_STDERR_DIR" ]; } || { echo "error: --wrapper-stderr-log parent directory missing or not writable: $WRAPPER_STDERR_DIR" >&2; exit 2; }
+    [ ! -d "$WRAPPER_STDERR_LOG" ] || { echo "error: --wrapper-stderr-log points to a directory, not a file: $WRAPPER_STDERR_LOG" >&2; exit 2; }
+    : > "$WRAPPER_STDERR_LOG" || { echo "error: cannot create/truncate --wrapper-stderr-log file: $WRAPPER_STDERR_LOG" >&2; exit 2; }
+    WRAPPER_LOG_READY=1
+  fi
+else
+  for req in "prompt:$PROMPT" "schema:$SCHEMA" "findings:$FINDINGS" "log:$LOG" "cd:$CD_DIR"; do
+    name="${req%%:*}"
+    val="${req#*:}"
+    if [ -z "$val" ]; then
+      echo "error: missing required --$name" >&2
+      usage
+      exit 2
+    fi
+  done
 
-# Establish FRESH, empty, writable output files BEFORE invoking codex. This
-# (a) truncates any stale log/findings from a PRIOR run so they can never be
-# parsed as this round's result (a stale healthy log must never produce a
-# false HEALTHY verdict); (b) surfaces an unwritable existing output FILE as a
-# config error here (exit 2) rather than as a silent failed redirection later;
-# and (c) guarantees that if codex does not run for any reason, the log is
-# EMPTY, so the health check reports UNHEALTHY — never a stale HEALTHY.
-: > "$LOG"      || { echo "error: cannot create/write --log file: $LOG" >&2; exit 2; }
-: > "$FINDINGS" || { echo "error: cannot create/write --findings file: $FINDINGS" >&2; exit 2; }
+  { [ -f "$PROMPT" ] && [ -r "$PROMPT" ]; } || { echo "error: prompt file not found or not readable: $PROMPT" >&2; exit 2; }
+  { [ -f "$SCHEMA" ] && [ -r "$SCHEMA" ]; } || { echo "error: schema file not found or not readable: $SCHEMA" >&2; exit 2; }
+  [ -d "$CD_DIR" ] || { echo "error: --cd directory not found: $CD_DIR" >&2; exit 2; }
 
-# With both outputs now established, reject a LOG==FINDINGS collision: the two
-# capture channels (the JSONL event log via redirected stdout, and the final
-# structured message via -o) must be distinct files, or codex would conflate
-# them into one and the health check / findings parser would read merged content.
-if [ "$LOG" -ef "$FINDINGS" ]; then
-  echo "error: --log and --findings must be distinct files (collision: $LOG == $FINDINGS)" >&2
-  exit 2
+  if [ ! -f "$SCRIPT_DIR/validate_external_review_output.py" ]; then
+    echo "error: sibling validator missing: $SCRIPT_DIR/validate_external_review_output.py" >&2
+    exit 2
+  fi
+
+  python3 -I -B - "$SCHEMA" "$SCRIPT_DIR" <<'PY' || { echo "error: schema file is invalid or uses unsupported keywords: $SCHEMA" >&2; exit 2; }
+import json, sys
+sys.path.insert(0, sys.argv[2])
+from validate_external_review_output import validate_schema_definition
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        schema = json.load(fh)
+except (OSError, json.JSONDecodeError, ValueError):
+    sys.exit(1)
+if validate_schema_definition(schema):
+    sys.exit(1)
+PY
+
+  PROMPT="$(abspath "$PROMPT")"     || { echo "error: cannot resolve --prompt path" >&2; exit 2; }
+  SCHEMA="$(abspath "$SCHEMA")"     || { echo "error: cannot resolve --schema path" >&2; exit 2; }
+  FINDINGS="$(abspath "$FINDINGS")" || { echo "error: cannot resolve --findings parent dir" >&2; exit 2; }
+  LOG="$(abspath "$LOG")"           || { echo "error: cannot resolve --log parent dir" >&2; exit 2; }
+  if [ -n "$WRAPPER_STDERR_LOG" ]; then
+    WRAPPER_STDERR_LOG="$(abspath "$WRAPPER_STDERR_LOG")" || { echo "error: cannot resolve --wrapper-stderr-log parent dir" >&2; exit 2; }
+  fi
+
+  LOG_DIR="$(dirname "$LOG")"
+  { [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; } || { echo "error: --log parent directory missing or not writable: $LOG_DIR" >&2; exit 2; }
+  [ ! -d "$LOG" ] || { echo "error: --log points to a directory, not a file: $LOG" >&2; exit 2; }
+  FINDINGS_DIR="$(dirname "$FINDINGS")"
+  { [ -d "$FINDINGS_DIR" ] && [ -w "$FINDINGS_DIR" ]; } || { echo "error: --findings parent directory missing or not writable: $FINDINGS_DIR" >&2; exit 2; }
+  [ ! -d "$FINDINGS" ] || { echo "error: --findings points to a directory, not a file: $FINDINGS" >&2; exit 2; }
+  if [ -n "$WRAPPER_STDERR_LOG" ]; then
+    WRAPPER_STDERR_DIR="$(dirname "$WRAPPER_STDERR_LOG")"
+    { [ -d "$WRAPPER_STDERR_DIR" ] && [ -w "$WRAPPER_STDERR_DIR" ]; } || { echo "error: --wrapper-stderr-log parent directory missing or not writable: $WRAPPER_STDERR_DIR" >&2; exit 2; }
+    [ ! -d "$WRAPPER_STDERR_LOG" ] || { echo "error: --wrapper-stderr-log points to a directory, not a file: $WRAPPER_STDERR_LOG" >&2; exit 2; }
+  fi
+
+  # Pre-touch collision checks across ALL input/output and output/output pairs
+  # BEFORE creating or truncating any file.
+  OUTPUT_PATHS=("$LOG" "$FINDINGS")
+  OUTPUT_LABELS=("--log" "--findings")
+  if [ -n "$WRAPPER_STDERR_LOG" ]; then
+    OUTPUT_PATHS+=("$WRAPPER_STDERR_LOG")
+    OUTPUT_LABELS+=("--wrapper-stderr-log")
+  fi
+
+  for in_path in "$PROMPT" "$SCHEMA"; do
+    for out_path in "${OUTPUT_PATHS[@]}"; do
+      if same_path "$in_path" "$out_path"; then
+        echo "error: input and output paths must be distinct (collision: $in_path == $out_path)" >&2
+        exit 2
+      fi
+    done
+  done
+
+  for i in "${!OUTPUT_PATHS[@]}"; do
+    j=$((i + 1))
+    while [ "$j" -lt "${#OUTPUT_PATHS[@]}" ]; do
+      if same_path "${OUTPUT_PATHS[$i]}" "${OUTPUT_PATHS[$j]}"; then
+        echo "error: ${OUTPUT_LABELS[$i]} and ${OUTPUT_LABELS[$j]} must be distinct files (collision: ${OUTPUT_PATHS[$i]} == ${OUTPUT_PATHS[$j]})" >&2
+        exit 2
+      fi
+      j=$((j + 1))
+    done
+  done
+
+  : > "$LOG"      || { echo "error: cannot create/write --log file: $LOG" >&2; exit 2; }
+  : > "$FINDINGS" || { echo "error: cannot create/write --findings file: $FINDINGS" >&2; exit 2; }
+  if [ -n "$WRAPPER_STDERR_LOG" ]; then
+    : > "$WRAPPER_STDERR_LOG" || { echo "error: cannot create/write --wrapper-stderr-log file: $WRAPPER_STDERR_LOG" >&2; exit 2; }
+    WRAPPER_LOG_READY=1
+  fi
 fi
 
-# Print all transitive descendant PIDs of $1 (NOT including $1), BFS over the
-# ps ppid table. macOS bash 3.2 has no native tree walk. Snapshotting the tree
-# BEFORE killing beats reparent-to-init: an orphan keeps its pid even after its
-# parent dies, so a pre-kill snapshot still names it.
+# ---- AUTH/BILLING fail-closed preflight (zero inference spend) --------------
+if ! command -v codex >/dev/null 2>&1; then
+  wrapper_log "external-review-codex: AUTH PREFLIGHT FAILED (codex binary not found in PATH)"
+  exit 3
+fi
+
+AUTH_OUT="$("${SCRUB[@]}" codex login status 2>&1)"
+AUTH_STATUS=$?
+if [ "$AUTH_STATUS" -ne 0 ]; then
+  wrapper_log "external-review-codex: AUTH PREFLIGHT FAILED (login-status-exit=$AUTH_STATUS)"
+  exit 3
+fi
+case "$AUTH_OUT" in
+  *"Logged in using ChatGPT"*)
+    wrapper_log "external-review-codex: AUTH OK (ChatGPT subscription) -- proceeding"
+    ;;
+  *)
+    wrapper_log "external-review-codex: AUTH PREFLIGHT FAILED (non-subscription auth: $(printf '%s' "$AUTH_OUT" | tr '\n' ' '))"
+    exit 3
+    ;;
+esac
+
+if [ "$CHECK_AUTH" -eq 1 ]; then
+  exit 0
+fi
+
 _descendant_pids() {
   _dp_ps=$(ps -eo pid=,ppid= 2>/dev/null)
   _dp_frontier="$1"
@@ -216,23 +278,17 @@ _descendant_pids() {
   done
 }
 
-# Reap the reviewer robustly. The reviewer can re-setpgid/setsid its work out of
-# the shell-assigned process group (sandbox helpers do this), so a group-only
-# kill misses escaped workers and a group-aliveness early-out can hang the
-# wrapper on `wait`. Guard on the PID's OWN liveness (never the group alone),
-# and kill the DIRECT PID (guaranteed to reach our own child) + its snapshotted
-# descendant tree + the process group. TERM -> 10s grace -> KILL.
 kill_review_group() {
   [ -n "${REVIEW_PID:-}" ] || return 0
   if ! kill -0 "$REVIEW_PID" 2>/dev/null && ! kill -0 -- "-$REVIEW_PID" 2>/dev/null; then
     return 0
   fi
   _targets="$REVIEW_PID $(_descendant_pids "$REVIEW_PID")"
-  kill -TERM $_targets 2>/dev/null          # direct PIDs (reaches the leader)
-  kill -TERM -- "-$REVIEW_PID" 2>/dev/null  # + the process group
+  kill -TERM $_targets 2>/dev/null
+  kill -TERM -- "-$REVIEW_PID" 2>/dev/null
   _waited=0
   while [ "$_waited" -lt 10 ]; do
-    kill -0 "$REVIEW_PID" 2>/dev/null || break  # leader gone -> wait will return
+    kill -0 "$REVIEW_PID" 2>/dev/null || break
     sleep 1
     _waited=$((_waited + 1))
   done
@@ -241,44 +297,33 @@ kill_review_group() {
   return 0
 }
 
-# Fresh --ephemeral reviewer each round (no resume): preserves the load-bearing
-# fresh-reviewer independence. --sandbox read-only: the reviewer reads the whole
-# repo to verify but cannot mutate it (no approval prompts -> autonomous-safe).
-# --json is BOOLEAN: it prints the JSONL event stream to stdout, which we
-# redirect to the log; -o captures the clean final structured message. The
-# prompt is delivered on bare stdin. OPENAI_API_KEY is scrubbed so a stray key
-# cannot silently divert the run to per-token API billing instead of the
-# included subscription quota.
-WEB_SEARCH_ARG=""
-WEB_SEARCH_MODE_CFG="-c web_search=disabled"
+WEB_SEARCH_ARGS=()
+WEB_SEARCH_CFG=()
 if [ "$WEB_SEARCH" = "on" ]; then
-  WEB_SEARCH_ARG="--search"
-  WEB_SEARCH_MODE_CFG=""
+  WEB_SEARCH_ARGS=(--search)
+else
+  WEB_SEARCH_CFG=(-c web_search=disabled)
 fi
-#
-# WEB_SEARCH_ARG is intentionally expanded unquoted below: empty vanishes, and
-# the on-value is a single top-level Codex argv word. Its closed-enum source
-# prevents spaces/globs from user input. WEB_SEARCH_MODE_CFG is also expanded
-# unquoted: the off-value splits into `-c` plus its config assignment, and the
-# on-value vanishes. It is constant data, not user input.
-#
-# The launch runs as a background job under set -m so it gets its OWN process
-# group (pgid == $!), which is what lets the watchdog kill codex AND any
-# descendants it leaves behind. set +m immediately after scopes job control to
-# the launch. The trap is EXIT-only DELIBERATELY: on bash, a TRAPPED INT/TERM
-# runs the handler and then RESUMES the script (which would run the health check
-# on a killed round and exit 0), while an UNTRAPPED fatal signal runs the EXIT
-# trap and dies with the signal status — the wanted semantics with no re-raise
-# machinery (verified empirically on bash 3.2.57).
+
+FEATURE_ARGS=()
+for feature in plugins apps remote_plugin plugin_sharing skill_search \
+  skill_mcp_dependency_install browser_use browser_use_external computer_use \
+  in_app_browser image_generation; do
+  FEATURE_ARGS+=(-c "features.${feature}=false")
+done
+
 set -m
-env -u OPENAI_API_KEY codex $WEB_SEARCH_ARG exec \
+"${SCRUB[@]}" codex \
+  ${WEB_SEARCH_ARGS[@]+"${WEB_SEARCH_ARGS[@]}"} \
+  exec \
   --ephemeral \
   --cd "$CD_DIR" \
   --sandbox read-only \
   --skip-git-repo-check \
   -m "$MODEL" \
   -c model_reasoning_effort="$EFFORT" \
-  $WEB_SEARCH_MODE_CFG \
+  ${WEB_SEARCH_CFG[@]+"${WEB_SEARCH_CFG[@]}"} \
+  "${FEATURE_ARGS[@]}" \
   --output-schema "$SCHEMA" \
   --json \
   -o "$FINDINGS" \
@@ -287,12 +332,6 @@ REVIEW_PID=$!
 trap kill_review_group EXIT
 set +m
 
-# Wall-clock watchdog: `codex exec` exposes no time/turn/tool-call bound, and a
-# reviewer can get stuck in a runaway tool-use loop for hours. A trip that lands
-# BEFORE turn.completed flushes (the common case) leaves no turn.completed
-# event, so the structural health check below lands the round on the normal
-# UNHEALTHY exit-1 path; the post-health marker logic handles the
-# trip-after-flush race.
 TIMED_OUT=0
 ELAPSED=0
 while kill -0 "$REVIEW_PID" 2>/dev/null; do
@@ -306,20 +345,16 @@ while kill -0 "$REVIEW_PID" 2>/dev/null; do
 done
 wait "$REVIEW_PID" 2>/dev/null
 
-# Structural health check + token-usage surfacing. The health verdict is success
-# iff some event has type == "turn.completed" AND no event has type
-# "turn.failed" AND every "error" event is a Codex transport notice (its string
-# message starts "Reconnecting..."; the stream resumed, and turn.completed
-# proves it). Each line is parsed as JSON and the `type` field matched
-# exactly — NEVER a substring scan, because a review whose content discusses
-# "turn.failed" / "error" (or quotes the event names) would trip a naive grep.
-# When a turn.completed event carries a `usage` block, the token figures are
-# surfaced to stderr (informational; never changes the verdict).
-python3 - "$LOG" <<'PY'
+# Structural health check via python3 -I -B:
+# 1) Validate JSONL event stream FIRST (turn.completed, no turn.failed, only Reconnecting... error events).
+# 2) ONLY when JSONL is healthy, validate $FINDINGS against --schema via validate_external_review_output.py.
+HEALTH_OUT="$(python3 -I -B - "$LOG" "$FINDINGS" "$SCHEMA" "$ROUND" "$SCRIPT_DIR" <<'PY' 2>&1
 import json
 import sys
 
-log_path = sys.argv[1]
+log_path, findings_path, schema_path, round_id, script_dir = sys.argv[1:6]
+sys.path.insert(0, script_dir)
+from validate_external_review_output import validate_schema
 
 completed = False
 failed = False
@@ -341,7 +376,7 @@ try:
                 completed = True
                 u = evt.get("usage")
                 if isinstance(u, dict):
-                    usage = u  # last turn.completed wins
+                    usage = u
             elif etype == "turn.failed":
                 failed = True
             elif etype == "error":
@@ -351,46 +386,74 @@ try:
 except OSError:
     sys.exit(1)
 
-healthy = completed and not failed
-
-# Graceful usage surfacing — never raises, never affects the health verdict.
 if usage is not None:
     def _g(k):
         v = usage.get(k)
-        return v if isinstance(v, int) else 0
-    inp = _g("input_tokens")
-    cached = _g("cached_input_tokens")
-    out = _g("output_tokens")
-    reasoning = _g("reasoning_output_tokens")
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
     sys.stderr.write(
-        f"external-review-codex: USAGE input={inp} cached_input={cached} "
-        f"output={out} reasoning={reasoning}\n"
+        f"external-review-codex: USAGE round={round_id} input={_g('input_tokens')} "
+        f"cached_input={_g('cached_input_tokens')} output={_g('output_tokens')} "
+        f"reasoning={_g('reasoning_output_tokens')}\n"
     )
 
-sys.exit(0 if healthy else 1)
-PY
-health=$?
+if not (completed and not failed):
+    sys.exit(1)
 
-# Watchdog marker — chosen AFTER the health check, because a kill can land
-# after turn.completed flushed (the review finished; the kill was cleanup of a
-# lingering process tree). Only the unhealthy-trip marker carries a
-# timeout-shaped token: the orchestrator's retryable classifier matches
-# `timed out`, and a healthy round must never be classifiable as a transient
-# failure.
+try:
+    with open(schema_path, "r", encoding="utf-8") as sf:
+        schema = json.load(sf)
+except (OSError, json.JSONDecodeError, ValueError) as exc:
+    sys.stderr.write(f"external-review-codex: UNHEALTHY findings validation failed: unreadable schema: {exc}\n")
+    sys.exit(1)
+
+try:
+    with open(findings_path, "r", encoding="utf-8") as ff:
+        raw_findings = ff.read().strip()
+except (OSError, UnicodeDecodeError) as exc:
+    sys.stderr.write(f"external-review-codex: UNHEALTHY findings validation failed: {exc}\n")
+    sys.exit(1)
+
+if not raw_findings:
+    sys.stderr.write("external-review-codex: UNHEALTHY findings validation failed: empty findings file\n")
+    sys.exit(1)
+
+try:
+    parsed_findings = json.loads(raw_findings)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"external-review-codex: UNHEALTHY findings validation failed: invalid JSON: {exc}\n")
+    sys.exit(1)
+
+errs = validate_schema(parsed_findings, schema)
+if errs:
+    sys.stderr.write(f"external-review-codex: UNHEALTHY findings validation failed: {'; '.join(errs[:5])}\n")
+    sys.exit(1)
+
+sys.exit(0)
+PY
+)"
+health=$?
+if [ -n "$HEALTH_OUT" ]; then
+  while IFS= read -r _line; do
+    wrapper_log "$_line"
+  done <<< "$HEALTH_OUT"
+fi
+
 if [ "$TIMED_OUT" -eq 1 ]; then
   if [ "$health" -eq 0 ]; then
-    FINDINGS_NOTE=""
-    [ -s "$FINDINGS" ] || FINDINGS_NOTE=" (findings file is empty)"
-    echo "external-review-codex: WATCHDOG-CLEANUP -- lingering reviewer process group killed after turn.completed$FINDINGS_NOTE" >&2
+    wrapper_log "external-review-codex: WATCHDOG-CLEANUP round=$ROUND seconds=$WATCHDOG_SECONDS -- lingering reviewer process group killed after turn.completed"
   else
-    echo "external-review-codex: WATCHDOG-TIMEOUT seconds=$WATCHDOG_SECONDS -- reviewer process group killed; review timed out after ${WATCHDOG_SECONDS}s" >&2
+    wrapper_log "external-review-codex: WATCHDOG-TIMEOUT round=$ROUND seconds=$WATCHDOG_SECONDS -- reviewer process group killed; review timed out after ${WATCHDOG_SECONDS}s"
   fi
 fi
 
 if [ "$health" -eq 0 ]; then
-  echo "external-review-codex: HEALTHY (turn.completed present, no failure event) -- findings=$FINDINGS log=$LOG" >&2
+  wrapper_log "external-review-codex: HEALTHY (turn.completed present, findings schema-valid) -- findings=$FINDINGS log=$LOG"
   exit 0
 fi
 
-echo "external-review-codex: UNHEALTHY (no turn.completed, or a turn.failed/non-reconnect error event present) -- inspect $LOG to classify retry-vs-skip" >&2
+if [ -n "$WRAPPER_STDERR_LOG" ]; then
+  wrapper_log "external-review-codex: UNHEALTHY -- inspect $LOG and $WRAPPER_STDERR_LOG to classify retry-vs-skip"
+else
+  wrapper_log "external-review-codex: UNHEALTHY -- inspect $LOG to classify retry-vs-skip"
+fi
 exit 1

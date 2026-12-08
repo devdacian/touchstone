@@ -77,7 +77,7 @@ TARGET="$TARGET_ABS"
 DEST="$TARGET/.touchstone/methodology"
 GITIGNORE="$TARGET/.gitignore"
 REVERSE_WRAPPER_ABS="$DEST/scripts/external-review/external-review-claude.sh"
-REVERSE_WRAPPER_RULE_LITERAL="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$REVERSE_WRAPPER_ABS")"
+REVERSE_WRAPPER_RULE_LITERAL="$(python3 -I -B -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$REVERSE_WRAPPER_ABS")"
 
 # Canonical two-line negation block (ORDER load-bearing: the `*` line then the `!` line —
 # a `!` before the `*`, or appended after a whole-dir `/.touchstone/`, is a silent no-op).
@@ -338,7 +338,7 @@ apply_ignoreall() {
 # (incl. the no-op). check-ignore --no-index is pattern-only, so DEST need not exist —
 # correct, since this runs before the payload swap.
 #   - every shipped payload file mapped to its dest path → MUST be NOT ignored.
-#   - artifact subtrees + ALL THREE root markers → MUST be ignored.
+#   - artifact subtrees + dotfile probe under .touchstone/ → MUST be ignored.
 verify_negation() {
   # check-ignore needs a git repo to consult the .gitignore; if the target isn't a
   # git repo there is nothing to verify (the ignore rules only matter under git).
@@ -356,17 +356,15 @@ verify_negation() {
     fi
   done < <(find "$SRC" -type f)
 
-  # Artifact / marker side: ALL of these MUST be ignored.
+  # Artifact side: ALL of these MUST be ignored.
   local probe
   for probe in \
     ".touchstone/plans/__verify_probe__.md" \
-    ".touchstone/logs/__verify_probe__/x.log" \
+    ".touchstone/logs/__verify_probe__/STATE.md" \
     ".touchstone/ext-review/__verify_probe__/x.json" \
-    ".touchstone/.session-state.md" \
-    ".touchstone/.open-dilemmas.md" \
-    ".touchstone/.consult-evidence.md"; do
+    ".touchstone/.verify_probe.md"; do
     if ! git -C "$TARGET" check-ignore -q --no-index "$probe" 2>/dev/null; then
-      echo "ERROR: .gitignore verification FAILED — a working artifact/marker is NOT ignored:" >&2
+      echo "ERROR: .gitignore verification FAILED — a working artifact is NOT ignored:" >&2
       echo "         $probe" >&2
       return 1
     fi
@@ -376,13 +374,14 @@ verify_negation() {
 
 # --ignore-all verify: the blanket rule must actually take effect (a host negation could
 # defeat it, or an ineffective write could leave the namespace tracked). Confirm a
-# methodology file AND a marker are BOTH ignored.
+# methodology file, a topic state file, and a root dotfile are ALL ignored.
 verify_ignoreall() {
   git -C "$TARGET" rev-parse --git-dir >/dev/null 2>&1 || return 0
   local probe
   for probe in \
     ".touchstone/methodology/TOUCHSTONE.md" \
-    ".touchstone/.session-state.md"; do
+    ".touchstone/logs/__verify_probe__/STATE.md" \
+    ".touchstone/.verify_probe.md"; do
     if ! git -C "$TARGET" check-ignore -q --no-index "$probe" 2>/dev/null; then
       echo "ERROR: --ignore-all verification FAILED — Touchstone is NOT fully ignored:" >&2
       echo "         $probe" >&2
@@ -450,7 +449,7 @@ else
   echo "Payload installed at $DEST."
 fi
 
-# --- PRINT (never write) the host agent-file stanzas, runtime setup snippets, and commit follow-up. ---
+# --- PRINT (never write) the host agent-file stanzas, migration notice, runtime setup snippets, and commit follow-up. ---
 if [ "$IGNORE_ALL" -ne 1 ]; then
   cat <<'COMMITNOTE'
 
@@ -463,14 +462,34 @@ the installer never stages or commits for you:
 
 To upgrade later: ./install.sh <host> --force → review `git diff .touchstone/methodology`
 → commit as above. --force refuses if your methodology has uncommitted local changes
-(commit/stash first, or pass --discard-local to overwrite them). If you pasted the
-AGENTS.md stanza or the README pointer from an earlier install, compare them with the
-current text printed below: older copies claim the core alone contains the reverse
-wrapper contract, which now lives in references/external-review-reverse.md (the core's
-intro points there, so a stale copy still reaches it).
+(commit/stash first, or pass --discard-local to overwrite them).
 --------------------------------------------------------------------------------
 COMMITNOTE
 fi
+
+cat <<'MIGRATION'
+
+================================================================================
+CLEAN-BREAK UPGRADE NOTICE (if upgrading from an older Touchstone payload)
+================================================================================
+The following legacy files were removed and replaced by modular references:
+  - TOUCHSTONE-claude.md                 -> references/runtime-claude.md
+  - references/external-review-reverse.md -> references/runtime-codex.md
+  - references/session-retention.md      -> references/recovery-and-checkpoints.md
+New references: references/review-lenses.md, references/runtime-agy.md,
+                references/runtime-t3.md.
+
+If your host repo previously pasted older Touchstone stanzas:
+  1. Remove any eager `@.touchstone/methodology/TOUCHSTONE-claude.md` import
+     from CLAUDE.md and update CLAUDE.md / AGENTS.md / README.md to the lean
+     pointer stanzas printed below (pointing to stable TOUCHSTONE.md).
+  2. Active runs transition: finish and reconcile any in-flight runs tracked
+     under legacy `.touchstone/.session-state.md`, `.touchstone/.open-dilemmas.md`,
+     or `review-state.md` before upgrading, or transfer live obligations and
+     prior external rejections into `.touchstone/logs/<topic>/STATE.md` before
+     resuming under this layout.
+================================================================================
+MIGRATION
 
 cat <<'STANZA'
 
@@ -481,31 +500,22 @@ Paste the stanzas below into your host repo's OWN CLAUDE.md and AGENTS.md
 ================================================================================
 
 ----- paste into your host's CLAUDE.md (Claude Code) -----------------------------
-This repo has Touchstone installed under `.touchstone/methodology/`. When doing
-skill / methodology / Touchstone / consult / review-loop / external-review work,
-read `.touchstone/methodology/TOUCHSTONE.md` (the runtime-neutral process) and
-`.touchstone/methodology/TOUCHSTONE-claude.md` (the Claude Code binding).
-
-Optional — always-on eager load: to pull the methodology into EVERY Claude session
-(it counts toward Claude Code's instruction-size budget; worth it only if Touchstone is
-used often), add the two lines shown in the
-fenced block below to the TOP of your CLAUDE.md, OUTSIDE the fence. An @import inside
-a fenced code block is intentionally inert, so these stay OFF until you move them out:
-
-```
-@.touchstone/methodology/TOUCHSTONE.md
-@.touchstone/methodology/TOUCHSTONE-claude.md
-```
-----------------------------------------------------------------------------------
-
------ paste into your host's AGENTS.md (Codex / OpenCode) ------------------------
 This repo has Touchstone installed under `.touchstone/methodology/`. Before any
 skill / methodology / Touchstone / consult / review-loop / external-review work,
-FIRST read `.touchstone/methodology/TOUCHSTONE.md` — the runtime-neutral process. When
-orchestrating a Claude reviewer, ALSO read
-`.touchstone/methodology/references/external-review-reverse.md` (the pinned reverse
-cross-model wrapper contract). Under Claude Code, ALSO read
-`.touchstone/methodology/TOUCHSTONE-claude.md` for the Claude-specific mechanisms.
+read `.touchstone/methodology/TOUCHSTONE.md` (which routes to the active runtime
+module under `.touchstone/methodology/references/runtime-claude.md` and on-demand
+references such as `references/review-lenses.md`). Keep this as an on-demand
+pointer rather than eager-importing the full methodology.
+----------------------------------------------------------------------------------
+
+----- paste into your host's AGENTS.md (Codex / Antigravity agy / T3 / OpenCode) -
+This repo has Touchstone installed under `.touchstone/methodology/`. Before any
+skill / methodology / Touchstone / consult / review-loop / external-review work,
+read `.touchstone/methodology/TOUCHSTONE.md` and the active runtime module under
+`.touchstone/methodology/references/` (`runtime-codex.md`, `runtime-agy.md`,
+`runtime-claude.md`, plus `runtime-t3.md` when inside T3 Code). Keep `AGENTS.md`
+under 20 KB (Antigravity caps per-rule auto-load at 24 KB); never `@`-include
+`TOUCHSTONE.md` directly.
 ----------------------------------------------------------------------------------
 
 STANZA
@@ -519,23 +529,24 @@ Touchstone does NOT edit your local Claude settings, Codex config, Codex rules,
 or host README. To make cross-model external review work unattended, configure
 the runtime(s) you plan to use.
 
-Claude Code orchestrates -> GPT/Codex reviews:
+Claude Code orchestrates -> GPT/Codex (or Antigravity agy) reviews:
 
-1. Install and authenticate the Codex CLI.
+1. Install and authenticate the Codex CLI (ChatGPT subscription) and/or agy CLI.
 2. In this host repo, create or edit the local, uncommitted file
-   .claude/settings.local.json and grant ONLY the Touchstone wrapper path:
+   .claude/settings.local.json and grant ONLY exact Touchstone wrapper paths:
 
    {
      "permissions": {
        "allow": [
-         "Bash(./.touchstone/methodology/scripts/external-review/external-review-codex.sh:*)"
+         "Bash(./.touchstone/methodology/scripts/external-review/external-review-codex.sh:*)",
+         "Bash(./.touchstone/methodology/scripts/external-review/external-review-agy.sh:*)"
        ]
      }
    }
 
-   Grant the wrapper path, not "codex exec:*". Never commit settings.local.json.
+   Grant wrapper paths, not "codex exec:*". Never commit settings.local.json.
 
-Codex/GPT orchestrates -> Claude reviews:
+Codex/GPT orchestrates -> Claude (or Antigravity agy) reviews:
 
 1. Install Claude Code and sign in with a Claude Pro/Max/Team subscription.
 2. For Codex auto_review, add a narrow rule to ~/.codex/rules/default.rules,
@@ -549,18 +560,34 @@ Codex/GPT orchestrates -> Claude reviews:
 
    This rule trusts the exact vendored wrapper file at this host path. If the
    repo moves, regenerate the rule. Review methodology bumps before committing
-   them.
+   them. To also allow Antigravity reviews from Codex, add a matching exact-path
+   rule for external-review-agy.sh.
 
    Do NOT allowlist "claude", "bash", "zsh", "env", directories, repo-relative
    paths, wildcard paths, generic external-review prefixes, or shell-wrapped
    commands. Invoke the reverse wrapper directly as the top-level command.
 
-   The reverse wrapper is billing/auth fail-closed: if first-party Claude
-   subscription auth is unavailable, it exits 3 and the Touchstone loop proceeds
+   All three wrappers are billing/auth fail-closed: if subscription auth or
+   quota is unavailable, they exit 3 and the Touchstone loop proceeds
    internal-only with a logged skip.
 
+Antigravity (agy) orchestrates -> Claude or Codex reviews:
+
+1. Run your session on gemini-4-neon-high (or follow model-family routing in
+   .touchstone/methodology/references/runtime-agy.md if running Claude/GPT in agy).
+2. Invoke external wrappers directly as plain top-level commands with
+   BypassSandbox: true so agy's sandbox does not block keychain/network access
+   and prefix auto-approval matches cleanly.
+
+T3 Code (native dual-mode overlay):
+
+1. Read .touchstone/methodology/references/runtime-t3.md alongside the active
+   provider module. Discover orchestrator_capabilities before delegating; run
+   read-only reviewers on the shared parent checkout (never isolation: "worktree")
+   and validate JSON output with validate_external_review_output.py (python3 -I -B).
+
 See the installed methodology and Touchstone README sections "Setting up
-cross-model review" and "Running unattended" for the full setup and smoke tests.
+cross-model review" and "Running unattended" for full setup and smoke checks.
 ----------------------------------------------------------------------------------
 
 RUNTIME
@@ -584,18 +611,17 @@ loop, launch your runtime in auto mode and paste a prompt like:
     claude --permission-mode auto       # Claude Code
     # or
     codex                               # Codex CLI
+    # or
+    agy --mode auto                     # Antigravity CLI (or T3 Code)
 
 > Fix a bug in `<file>`: <describe the bug, or the improvement>. Follow the Touchstone
 > process in `.touchstone/methodology/TOUCHSTONE.md` — gather context, run the
 > expert consult, then the review loop(s) scaled to the change's risk, and keep the
 > test suite green. Stay in auto mode; keep the plan as a file under
 > `.touchstone/plans/`, not a runtime plan mode.
-
-Under Claude Code the agent also reads `.touchstone/methodology/TOUCHSTONE-claude.md`
-automatically.
 ----------------------------------------------------------------------------------
 
-This pointer cites only STABLE methodology paths, so it does NOT need re-pasting
-when you upgrade Touchstone — a version bump changes the payload, not these paths.
+This pointer cites only the STABLE entry path (`.touchstone/methodology/TOUCHSTONE.md`),
+so it does not need re-pasting on future upgrades.
 
 README

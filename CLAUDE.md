@@ -1,20 +1,29 @@
 # Claude Code entry (Touchstone source repo)
 
 This repo develops Touchstone and dogfoods it on itself; the methodology lives
-under `.touchstone/methodology/`. Because Touchstone is always relevant here, this
-entry file eager-imports the full methodology so every session has it loaded:
+under `.touchstone/methodology/`.
 
-@.touchstone/methodology/TOUCHSTONE.md
-@.touchstone/methodology/TOUCHSTONE-claude.md
+Before any skill / methodology / Touchstone / consult / review-loop /
+external-review work, read `.touchstone/methodology/TOUCHSTONE.md` (the lean
+runtime-neutral core) and `.touchstone/methodology/references/runtime-claude.md`
+(plus `references/runtime-t3.md` when running inside T3 Code, and
+`references/review-lenses.md` before assembling any review prompt). Keep this
+entry file as an on-demand pointer rather than eager-importing the full
+methodology.
 
-This repo's own dogfood tests for the external-review machinery live in
-`tests/external-review/` (NOT under `.touchstone/methodology/`, so they are never
-vendored into hosts). When you change the classifier or wrappers under
-`.touchstone/methodology/scripts/external-review/`, run and keep them green:
-`bash tests/external-review/test-classifier.sh` and
-`bash tests/external-review/test-forward-wrapper-argv.sh` and
-`bash tests/external-review/test-reverse-wrapper-argv.sh`.
+This repo's own dogfood tests live in `tests/` (outside `.touchstone/methodology/`,
+so they are never vendored into hosts). Run and keep the full suite green
+whenever you change `.touchstone/methodology/` or `install.sh`:
 
-When you change `install.sh`, run and keep green:
-`bash -n install.sh` and
-`bash tests/test-install-output.sh`.
+```sh
+bash tests/run-all.sh
+```
+
+Individual test scripts:
+- `tests/external-review/test-validator.sh`
+- `tests/external-review/test-classifier.sh`
+- `tests/external-review/test-forward-wrapper-argv.sh`
+- `tests/external-review/test-reverse-wrapper-argv.sh`
+- `tests/external-review/test-agy-wrapper.sh`
+- `tests/test-install-output.sh`
+- `tests/test-doc-links.sh`

@@ -7,11 +7,10 @@
 # In THIS (the SOURCE) repo we commit the methodology machinery under
 # `.touchstone/methodology/` via the negation below, so the installable payload bytes
 # are tracked and dogfooded in place. Everything else under `.touchstone/` stays
-# ignored: the mutable working artifacts — plans/, per-topic logs/, external-model
-# ext-review/ — and the root marker files (.session-state.md / .open-dilemmas.md /
-# .consult-evidence.md). `/.touchstone/*` ignores the CONTENTS (a whole-dir
-# `/.touchstone/` ignore could not be negated), then `!/.touchstone/methodology/`
-# re-includes just the machinery.
+# ignored: the mutable working artifacts — plans/, per-topic logs/<topic>/STATE.md,
+# and external-model ext-review/<topic>/ outputs. `/.touchstone/*` ignores the
+# CONTENTS (a whole-dir `/.touchstone/` ignore could not be negated), then
+# `!/.touchstone/methodology/` re-includes just the machinery.
 # (A HOST repo that installs Touchstone gets this SAME two-line negation model by
 # default: it commits the vendored `.touchstone/methodology/` and ignores only the
 # artifacts, so a fresh checkout has Touchstone ready for contributors. A host can opt

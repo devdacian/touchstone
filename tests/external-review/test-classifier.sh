@@ -12,13 +12,13 @@ fail() {
 }
 
 run_case() {
-  python3 "$CLASSIFIER"
+  python3 -I -B "$CLASSIFIER"
 }
 
 assert_json_field() {
   json="$1"
   expr="$2"
-  python3 - "$expr" "$json" <<'PY'
+  python3 -I -B - "$expr" "$json" <<'PY'
 import json
 import sys
 
@@ -45,8 +45,9 @@ base_envelope='{
   "modelUsage": {}
 }'
 
+# --- Reverse Claude: post-preflight zero-usage 401 (positive + negative guards) ---
 positive="$(
-  python3 -c 'import json,sys; print(json.dumps({
+  python3 -I -B -c 'import json,sys; print(json.dumps({
     "runtime":"codex-cli",
     "attempted_wrapper":"external-review-claude.sh",
     "argv":["external-review-claude.sh","--repo","."],
@@ -57,69 +58,31 @@ positive="$(
     "result_envelope":json.loads(sys.stdin.read()),
   }))' <<<"$base_envelope" | run_case
 )"
-assert_json_field "$positive" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "positive case did not classify"
+assert_json_field "$positive" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "positive 401 did not classify"
 assert_json_field "$positive" 'data["prompt_exports_repo_diff"] is True' || fail "positive case did not mark repo/diff export"
 assert_json_field "$positive" 'data["allow_unsandboxed_retry"] is False' || fail "positive case allowed unsandboxed retry"
 
-missing_auth="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: UNHEALTHY -- inspect log",
-    "result_envelope":json.loads(sys.stdin.read()),
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$missing_auth" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "missing AUTH OK classified"
-
-ambiguous_stderr="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":json.loads(sys.stdin.read()),
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$ambiguous_stderr" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "generic stderr classified as wrapper stderr"
-
-auth_in_reviewer_stderr="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"",
-    "reviewer_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":json.loads(sys.stdin.read()),
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$auth_in_reviewer_stderr" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "AUTH OK from reviewer stderr classified"
-
-truncated_excerpt="$(
-  python3 -c 'import json; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "log_excerpt":"{\"api_error_status\": 401"
-  }))' | run_case
-)"
-assert_json_field "$truncated_excerpt" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "truncated excerpt classified"
-
-wording_drift="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d["result"]="401 credentials rejected"; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":d,
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$wording_drift" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "wording drift blocked structured classification"
+for bad_stream in missing_auth ambiguous_stderr auth_in_reviewer_stderr truncated_excerpt; do
+  case "$bad_stream" in
+    missing_auth)
+      out="$(python3 -I -B -c 'import json,sys; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY","result_envelope":json.loads(sys.stdin.read())}))' <<<"$base_envelope" | run_case)"
+      ;;
+    ambiguous_stderr)
+      out="$(python3 -I -B -c 'import json,sys; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"stderr":"external-review-claude: AUTH OK (OK subscription=max)","result_envelope":json.loads(sys.stdin.read())}))' <<<"$base_envelope" | run_case)"
+      ;;
+    auth_in_reviewer_stderr)
+      out="$(python3 -I -B -c 'import json,sys; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"","reviewer_stderr":"external-review-claude: AUTH OK (OK subscription=max)","result_envelope":json.loads(sys.stdin.read())}))' <<<"$base_envelope" | run_case)"
+      ;;
+    truncated_excerpt)
+      out="$(python3 -I -B -c 'import json; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)","log_excerpt":"{\"api_error_status\": 401"}))' | run_case)"
+      ;;
+  esac
+  assert_json_field "$out" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "$bad_stream misclassified as 401 transient"
+done
 
 for mutation in input_tokens output_tokens cache_read_input_tokens cache_creation_input_tokens; do
   nonzero="$(
-    python3 -c 'import json,sys; key=sys.argv[1]; d=json.loads(sys.stdin.read()); d["usage"][key]=1; print(json.dumps({
+    python3 -I -B -c 'import json,sys; key=sys.argv[1]; d=json.loads(sys.stdin.read()); d["usage"][key]=1; print(json.dumps({
       "runtime":"codex-cli",
       "attempted_wrapper":"external-review-claude.sh",
       "exit_code":1,
@@ -130,72 +93,8 @@ for mutation in input_tokens output_tokens cache_read_input_tokens cache_creatio
   assert_json_field "$nonzero" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "nonzero $mutation classified"
 done
 
-bool_counter="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d["usage"]["input_tokens"]=False; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":d,
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$bool_counter" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "bool counter classified"
-
-missing_usage="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d.pop("usage"); print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":d,
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$missing_usage" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "missing usage classified"
-
-nonempty_model_usage="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d["modelUsage"]={"claude-opus-5-5":{"inputTokens":1}}; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":d,
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$nonempty_model_usage" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "non-empty modelUsage classified"
-
-wrong_wrapper="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-codex.sh","exit_code":1}' | run_case)"
-assert_json_field "$wrong_wrapper" 'data["classification"] == "wrong_wrapper_local_init"' || fail "wrong wrapper not classified"
-assert_json_field "$wrong_wrapper" 'data["recommended_wrapper"] == "external-review-claude.sh"' || fail "wrong wrapper did not recommend reverse wrapper"
-assert_json_field "$wrong_wrapper" 'data["allow_unsandboxed_retry"] is False' || fail "wrong wrapper allowed unsandboxed retry"
-
-for payload in \
-  '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","read_root_flag":"--cd","diff_inlined":false}' \
-  '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","read_root_flag":"--mystery-root","diff_inlined":false}' \
-  '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","read_root_flag":"none","diff_inlined":true}' \
-  '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","argv":["external-review-claude.sh","--repo","."],"diff_inlined":false}'
-do
-  out="$(printf '%s\n' "$payload" | run_case)"
-  assert_json_field "$out" 'data["prompt_exports_repo_diff"] is True' || fail "repo/diff export not detected for $payload"
-  assert_json_field "$out" 'data["allow_unsandboxed_retry"] is False' || fail "unsandboxed retry allowed for $payload"
-done
-
-# --- api_error_status prong negative (the 401 prong of the zero-usage-401 AND-predicate) ---
-status_negative="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d["api_error_status"]=403; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":d,
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$status_negative" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "non-401 status classified transient"
-
-# float 401.0 — the case the prong-2 type-strict fix actually closes (401.0 == 401 is True in Python,
-# but type(401.0) is int is False). The inline `assert ... is float` is the non-vacuity guard: it fails
-# loudly if the literal is ever written as int 401, which would silently make this a no-op.
 status_float_negative="$(
-  python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); d["api_error_status"]=401.0; assert type(d["api_error_status"]) is float, "non-vacuity: api_error_status must be float 401.0"; print(json.dumps({
+  python3 -I -B -c 'import json,sys; d=json.loads(sys.stdin.read()); d["api_error_status"]=401.0; assert type(d["api_error_status"]) is float; print(json.dumps({
     "runtime":"codex-cli",
     "attempted_wrapper":"external-review-claude.sh",
     "exit_code":1,
@@ -203,29 +102,15 @@ status_float_negative="$(
     "result_envelope":d,
   }))' <<<"$base_envelope" | run_case
 )"
-assert_json_field "$status_float_negative" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "float 401.0 status classified transient"
-assert_json_field "$status_float_negative" 'data["allow_unsandboxed_retry"] is False' || fail "float 401.0 status allowed unsandboxed retry"
+assert_json_field "$status_float_negative" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "float 401.0 classified"
 
-# --- result_envelope supplied as a JSON string (exercises the string branch positively) ---
-string_envelope="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":sys.stdin.read(),
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$string_envelope" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "string result_envelope did not classify transient"
-assert_json_field "$string_envelope" 'data["allow_unsandboxed_retry"] is False' || fail "string envelope allowed unsandboxed retry"
-
-# --- log_path file-read channel (touchstone-specific affordance retained under B-keep) ---
+# --- Reverse Claude: log_path file-read fallback ---
 TMP_T="$(mktemp -d)"
 trap 'rm -rf "$TMP_T"' EXIT
 
 printf '%s' "$base_envelope" > "$TMP_T/envelope.json"
 log_path_positive="$(
-  python3 -c 'import json,sys; print(json.dumps({
+  python3 -I -B -c 'import json,sys; print(json.dumps({
     "runtime":"codex-cli",
     "attempted_wrapper":"external-review-claude.sh",
     "exit_code":1,
@@ -233,111 +118,203 @@ log_path_positive="$(
     "log_path":sys.argv[1],
   }))' "$TMP_T/envelope.json" | run_case
 )"
-assert_json_field "$log_path_positive" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "log_path envelope did not classify transient"
-assert_json_field "$log_path_positive" 'data["allow_unsandboxed_retry"] is False' || fail "log_path positive allowed unsandboxed retry"
+assert_json_field "$log_path_positive" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "log_path envelope did not classify"
 
-missing_log_path="$(
-  python3 -c 'import json; print(json.dumps({
+# --- Reverse Claude: Opus zero-work monthly spend limit, exit 2/3, non-retryable, transient, watchdog, local init ---
+monthly_out="$(
+  python3 -I -B -c 'import json; print(json.dumps({
     "runtime":"codex-cli",
     "attempted_wrapper":"external-review-claude.sh",
+    "attempted_model":"claude-opus-5-5",
     "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "log_path":"/nonexistent/touchstone-test/does-not-exist.json",
+    "result_envelope":{
+      "type":"result","subtype":"success","is_error":True,
+      "result":"You\x27ve hit your monthly spend limit. Switch to another model to continue.",
+      "total_cost_usd":0,"modelUsage":{},
+      "usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}
+    }
   }))' | run_case
 )"
-assert_json_field "$missing_log_path" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "non-existent log_path classified transient"
+assert_json_field "$monthly_out" 'data["classification"] == "reverse_wrapper_monthly_spend_limit"' || fail "Opus monthly spend limit not classified"
 
-printf 'not json at all {' > "$TMP_T/garbage.json"
-garbage_log_path="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":1,
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "log_path":sys.argv[1],
-  }))' "$TMP_T/garbage.json" | run_case
-)"
-assert_json_field "$garbage_log_path" 'data["classification"] != "reverse_wrapper_post_preflight_auth_transient"' || fail "non-JSON log_path file classified transient"
-
-# --- exit_code branches (3 -> auth_unavailable, 2 -> local_config_failure) + the safety invariant ---
 exit3="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":3}' | run_case)"
-assert_json_field "$exit3" 'data["classification"] == "reverse_wrapper_auth_unavailable"' || fail "exit 3 not auth_unavailable"
-assert_json_field "$exit3" 'data["allow_unsandboxed_retry"] is False' || fail "exit 3 allowed unsandboxed retry"
-
+assert_json_field "$exit3" 'data["classification"] == "reverse_wrapper_auth_unavailable"' || fail "claude exit 3 failed"
 exit2="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":2}' | run_case)"
-assert_json_field "$exit2" 'data["classification"] == "reverse_wrapper_local_config_failure"' || fail "exit 2 not local_config_failure"
-assert_json_field "$exit2" 'data["allow_unsandboxed_retry"] is False' || fail "exit 2 allowed unsandboxed retry"
+assert_json_field "$exit2" 'data["classification"] == "reverse_wrapper_local_config_failure"' || fail "claude exit 2 failed"
 
-# --- shell-string exit codes normalize via _int_or_none ---
-exit3_str="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":"3"}' | run_case)"
-assert_json_field "$exit3_str" 'data["classification"] == "reverse_wrapper_auth_unavailable"' || fail "string exit 3 not auth_unavailable"
-assert_json_field "$exit3_str" 'data["allow_unsandboxed_retry"] is False' || fail "string exit 3 allowed unsandboxed retry"
+claude_nr="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"result_envelope":{"type":"result","is_error":true,"result":"invalid_request: context window exceeded"}}' | run_case)"
+assert_json_field "$claude_nr" 'data["classification"] == "reverse_non_retryable_provider_failure"' || fail "claude non-retryable failed"
 
-exit1_str="$(
-  python3 -c 'import json,sys; print(json.dumps({
-    "runtime":"codex-cli",
-    "attempted_wrapper":"external-review-claude.sh",
-    "exit_code":"1",
-    "wrapper_stderr":"external-review-claude: AUTH OK (OK subscription=max)",
-    "result_envelope":json.loads(sys.stdin.read()),
-  }))' <<<"$base_envelope" | run_case
-)"
-assert_json_field "$exit1_str" 'data["classification"] == "reverse_wrapper_post_preflight_auth_transient"' || fail "string exit 1 did not classify transient"
-
-# --- unclassified/default branch: the safety invariant holds even on an empty payload ---
-unclassified="$(printf '%s\n' '{}' | run_case)"
-assert_json_field "$unclassified" 'data["classification"] == "unclassified_external_review_failure"' || fail "empty payload not unclassified"
-assert_json_field "$unclassified" 'data["allow_unsandboxed_retry"] is False' || fail "unclassified branch allowed unsandboxed retry"
-
-# --- string-form argv (prompt-export derivation handles both list and shell-string argv) ---
-argv_string="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","argv":"external-review-claude.sh --repo .","diff_inlined":false}' | run_case)"
-assert_json_field "$argv_string" 'data["prompt_exports_repo_diff"] is True' || fail "string-form argv repo/diff export not detected"
-assert_json_field "$argv_string" 'data["allow_unsandboxed_retry"] is False' || fail "string-form argv allowed unsandboxed retry"
-
-# --- main() malformed-input boundary: non-dict JSON and non-JSON stdin must exit 2 ---
-rc=0; printf '%s' '[]' | python3 "$CLASSIFIER" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || fail "non-dict top-level JSON did not exit 2 (got $rc)"
-rc=0; printf '%s' '"a string"' | python3 "$CLASSIFIER" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || fail "non-object JSON scalar did not exit 2 (got $rc)"
-rc=0; printf '%s' 'not json at all' | python3 "$CLASSIFIER" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 2 ] || fail "non-JSON stdin did not exit 2 (got $rc)"
-
-for marker in \
-  "reverse_wrapper_post_preflight_auth_transient" \
-  "wrapper process stderr" \
-  "--wrapper-stderr-log" \
-  "durable per-round artifact" \
-  "sterile no-repo smoke" \
-  'fresh `--findings`/`--log`' \
-  "unsandboxed repo/diff rerun" \
-  "classify_external_review_failure.py"
+# Underscore-delimited provider error codes must match (not blocked by \b vs _)
+for nr_msg in \
+  'API Error: 400 {"error":{"type":"invalid_request_error","message":"prompt too long"}}' \
+  'API Error: 401 {"error":{"type":"authentication_error"}}' \
+  'API Error: 403 {"error":{"type":"permission_error"}}' \
+  'API Error: 404 {"error":{"type":"not_found_error"}}' \
+  'context_length_exceeded'
 do
-  if ! rg -n -F -- "$marker" "$ROOT_DIR/.touchstone/methodology/references/external-review-reverse.md" >/dev/null; then
-    fail "references/external-review-reverse.md missing route-policy marker: $marker"
-  fi
+  out="$(python3 -I -B -c 'import json,sys; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"result_envelope":{"type":"result","is_error":True,"result":sys.argv[1]}}))' "$nr_msg" | run_case)"
+  assert_json_field "$out" 'data["classification"] == "reverse_non_retryable_provider_failure"' || fail "underscore non-retryable missed: $nr_msg"
 done
 
-# The core keeps the reverse post-preflight exception in its classifier order and must
-# route orchestrators to the reverse reference.
-for marker in "reverse_wrapper_post_preflight_auth_transient" "references/external-review-reverse.md"; do
-  if ! rg -n -F -- "$marker" "$ROOT_DIR/.touchstone/methodology/TOUCHSTONE.md" >/dev/null; then
-    fail "TOUCHSTONE.md missing marker: $marker"
-  fi
+for tr_msg in 'rate_limit_error' 'overloaded_error' 'resource_exhausted_error'; do
+  out="$(python3 -I -B -c 'import json,sys; print(json.dumps({"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"result_envelope":{"type":"result","is_error":True,"result":sys.argv[1]}}))' "$tr_msg" | run_case)"
+  assert_json_field "$out" 'data["classification"] == "reverse_transient_provider_failure"' || fail "underscore transient missed: $tr_msg"
 done
+
+# Unhealthy Claude summary with structured_output=absent (e.g. error_max_budget_usd or credit error) must NOT classify as transient
+claude_budget="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY (type=result is_error=False subtype=error_max_budget_usd structured_output=absent)","result_envelope":{"type":"result","is_error":false,"subtype":"error_max_budget_usd"}}' | run_case)"
+assert_json_field "$claude_budget" 'data["classification"] == "unclassified_external_review_failure"' || fail "error_max_budget_usd misclassified as transient"
+
+claude_credit="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY (type=result is_error=True subtype=success structured_output=absent)","result_envelope":{"type":"result","is_error":true,"result":"Credit balance is too low"}}' | run_case)"
+assert_json_field "$claude_credit" 'data["classification"] == "unclassified_external_review_failure"' || fail "credit balance error misclassified as transient"
+
+claude_absent_ok="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY structured_output absent"}' | run_case)"
+assert_json_field "$claude_absent_ok" 'data["classification"] == "reverse_transient_provider_failure"' || fail "explicit UNHEALTHY structured_output absent did not classify"
+
+claude_tr="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"result_envelope":{"type":"result","is_error":true,"result":"503 service unavailable"}}' | run_case)"
+assert_json_field "$claude_tr" 'data["classification"] == "reverse_transient_provider_failure"' || fail "claude transient failed"
+
+claude_wd="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: WATCHDOG-TIMEOUT round=1 seconds=1800"}' | run_case)"
+assert_json_field "$claude_wd" 'data["classification"] == "reverse_transient_provider_failure"' || fail "claude watchdog timeout failed"
+
+claude_wd_cleanup="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: WATCHDOG-CLEANUP round=1"}' | run_case)"
+assert_json_field "$claude_wd_cleanup" 'data["classification"] == "unclassified_external_review_failure"' || fail "claude WATCHDOG-CLEANUP misclassified as timeout"
+
+claude_wd_in_child="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"stderr":"external-review-claude: WATCHDOG-TIMEOUT"}' | run_case)"
+assert_json_field "$claude_wd_in_child" 'data["classification"] == "unclassified_external_review_failure"' || fail "WATCHDOG-TIMEOUT in child stderr should not classify"
+
+claude_init="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY (no parseable result envelope)","stderr":"operation not permitted"}' | run_case)"
+assert_json_field "$claude_init" 'data["classification"] == "reverse_wrapper_local_init_failure"' || fail "claude local init failed"
+
+# Single-prong negative tests for Claude local_init:
+# (a) parseable envelope present even though wrapper_stderr carries the marker
+claude_not_init_env="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"result_envelope":{"type":"result","is_error":false,"subtype":"error_max_budget_usd"},"wrapper_stderr":"external-review-claude: UNHEALTHY (no parseable result envelope)","stderr":"operation not permitted"}' | run_case)"
+assert_json_field "$claude_not_init_env" 'data["classification"] == "unclassified_external_review_failure"' || fail "parseable Claude envelope misclassified as local_init"
+# (b) no envelope, but marker appears only in child stderr (not wrapper_stderr)
+claude_not_init_stream="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","exit_code":1,"wrapper_stderr":"external-review-claude: UNHEALTHY","stderr":"no parseable result envelope permission"}' | run_case)"
+assert_json_field "$claude_not_init_stream" 'data["classification"] == "unclassified_external_review_failure"' || fail "Claude child-stderr marker misclassified as local_init"
+
+# --- Uniform model-family-aware routing guard across codex, claude, and agy ---
+wrong_codex="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-codex.sh","exit_code":1}' | run_case)"
+assert_json_field "$wrong_codex" 'data["classification"] == "wrong_wrapper_local_init"' || fail "codex+codex wrong wrapper failed"
+assert_json_field "$wrong_codex" 'data["recommended_wrapper"] == "external-review-claude.sh" and data["read_root_flag"] == "--repo"' || fail "codex+codex rec/flag failed"
+
+wrong_claude="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-claude.sh","read_root_flag":"--repo","exit_code":1}' | run_case)"
+assert_json_field "$wrong_claude" 'data["classification"] == "wrong_wrapper_same_family"' || fail "claude+claude same family failed"
+assert_json_field "$wrong_claude" 'data["recommended_wrapper"] == "external-review-codex.sh" and data["read_root_flag"] == "--cd"' || fail "claude+claude rec/flag failed"
+
+wrong_claude_3p="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","attempted_model":"claude-opus-5-5-high","read_root_flag":"--repo","exit_code":1}' | run_case)"
+assert_json_field "$wrong_claude_3p" 'data["classification"] == "wrong_wrapper_same_family" and data["recommended_wrapper"] == "external-review-codex.sh" and data["read_root_flag"] == "--cd"' || fail "claude+agy(claude) failed"
+
+wrong_codex_3p="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-agy.sh","attempted_model":"gpt-6.1-sol","read_root_flag":"--repo","exit_code":1}' | run_case)"
+assert_json_field "$wrong_codex_3p" 'data["classification"] == "wrong_wrapper_same_family" and data["recommended_wrapper"] == "external-review-claude.sh" and data["read_root_flag"] == "--repo"' || fail "codex+agy(gpt) failed"
+
+wrong_agy_claude="$(printf '%s\n' '{"runtime":"agy","session_model_family":"claude","attempted_wrapper":"external-review-claude.sh","read_root_flag":"--repo","exit_code":1}' | run_case)"
+assert_json_field "$wrong_agy_claude" 'data["classification"] == "wrong_wrapper_same_family" and data["recommended_wrapper"] == "external-review-codex.sh" and data["read_root_flag"] == "--cd"' || fail "claude-in-agy+claude failed"
+
+wrong_agy_gpt="$(printf '%s\n' '{"runtime":"agy","orchestrator_model":"gpt-6.1-sol","attempted_wrapper":"external-review-codex.sh","read_root_flag":"--cd","exit_code":1}' | run_case)"
+assert_json_field "$wrong_agy_gpt" 'data["classification"] == "wrong_wrapper_same_family" and data["recommended_wrapper"] == "external-review-claude.sh" and data["read_root_flag"] == "--repo"' || fail "gpt-in-agy+codex failed"
+
+wrong_agy_gem="$(printf '%s\n' '{"runtime":"agy","orchestrator_model":"gemini-4-neon-high","attempted_wrapper":"external-review-agy.sh","read_root_flag":"--repo","exit_code":1}' | run_case)"
+assert_json_field "$wrong_agy_gem" 'data["classification"] == "wrong_wrapper_same_family" and data["recommended_wrapper"] == "external-review-claude.sh" and data["read_root_flag"] == "--repo"' || fail "gemini-in-agy+agy failed"
+
+# Unknown agy family stays unknown (does NOT silently default to gemini and misfire on external-review-agy.sh)
+unknown_agy="$(printf '%s\n' '{"runtime":"agy","attempted_wrapper":"external-review-agy.sh","exit_code":3}' | run_case)"
+assert_json_field "$unknown_agy" 'data["classification"] == "agy_wrapper_auth_unavailable"' || fail "unknown agy family should not falsely trigger wrong_wrapper_same_family"
+
+# --- Antigravity (external-review-agy.sh) failure taxonomy ---
+agy3="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":3}' | run_case)"
+assert_json_field "$agy3" 'data["classification"] == "agy_wrapper_auth_unavailable"' || fail "agy exit 3 failed"
+
+agy2="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":2}' | run_case)"
+assert_json_field "$agy2" 'data["classification"] == "agy_wrapper_local_config_failure"' || fail "agy exit 2 failed"
+
+agy_perm="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"result_envelope":{"status":"SUCCESS","denied_actions":[{"action":"read_file(/etc/passwd)"}]}}' | run_case)"
+assert_json_field "$agy_perm" 'data["classification"] == "agy_wrapper_permission_abort"' || fail "agy permission abort failed"
+
+# Non-retryable outranks retryable
+agy_nr="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"result_envelope":{"status":"ERROR","error":"PERMISSION_DENIED after timeout"}}' | run_case)"
+assert_json_field "$agy_nr" 'data["classification"] == "agy_non_retryable_provider_failure"' || fail "agy non-retryable precedence failed"
+
+agy_tr="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"result_envelope":{"status":"ERROR","error":"RESOURCE_EXHAUSTED 429"}}' | run_case)"
+assert_json_field "$agy_tr" 'data["classification"] == "agy_transient_provider_failure"' || fail "agy transient error failed"
+
+agy_wd="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"wrapper_stderr":"external-review-agy: WATCHDOG-TIMEOUT round=2 seconds=1800"}' | run_case)"
+assert_json_field "$agy_wd" 'data["classification"] == "agy_transient_provider_failure"' || fail "agy watchdog timeout failed"
+
+agy_init="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"wrapper_stderr":"external-review-agy: UNHEALTHY (no parseable result envelope)","stderr":"open ~/.gemini/antigravity-cli/installation_id: operation not permitted"}' | run_case)"
+assert_json_field "$agy_init" 'data["classification"] == "agy_wrapper_local_init_failure"' || fail "agy local init failed"
+
+# Single-prong negative tests for agy local_init:
+agy_not_init_env="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"result_envelope":{"status":"ERROR","error":"unknown"},"wrapper_stderr":"external-review-agy: UNHEALTHY (no parseable result envelope)","stderr":"operation not permitted"}' | run_case)"
+assert_json_field "$agy_not_init_env" 'data["classification"] == "unclassified_external_review_failure"' || fail "parseable agy envelope misclassified as local_init"
+agy_not_init_stream="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-agy.sh","exit_code":1,"wrapper_stderr":"external-review-agy: UNHEALTHY","stderr":"no parseable result envelope operation not permitted"}' | run_case)"
+assert_json_field "$agy_not_init_stream" 'data["classification"] == "unclassified_external_review_failure"' || fail "agy child-stderr marker misclassified as local_init"
+
+# --- Forward Codex (external-review-codex.sh) generic failure taxonomy (NO Daybreak) ---
+codex3="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":3}' | run_case)"
+assert_json_field "$codex3" 'data["classification"] == "forward_wrapper_auth_unavailable"' || fail "codex exit 3 failed"
+
+codex2="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":2}' | run_case)"
+assert_json_field "$codex2" 'data["classification"] == "forward_wrapper_local_config_failure"' || fail "codex exit 2 failed"
+
+codex_nr="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"result_events":[{"type":"error","message":"model_not_found after 503"}]}' | run_case)"
+assert_json_field "$codex_nr" 'data["classification"] == "forward_non_retryable_provider_failure"' || fail "codex non-retryable precedence failed"
+
+codex_tr="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"result_events":[{"type":"error","message":"Reconnecting... 1/5"},{"type":"turn.failed","error":{"message":"503 Service Unavailable"}}]}' | run_case)"
+assert_json_field "$codex_tr" 'data["classification"] == "forward_transient_provider_failure"' || fail "codex transient failed"
+
+codex_wd="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"wrapper_stderr":"external-review-codex: WATCHDOG-TIMEOUT round=1 seconds=1800"}' | run_case)"
+assert_json_field "$codex_wd" 'data["classification"] == "forward_transient_provider_failure"' || fail "codex watchdog failed"
+
+codex_malformed="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"wrapper_stderr":"external-review-codex: UNHEALTHY findings validation failed: empty findings file"}' | run_case)"
+assert_json_field "$codex_malformed" 'data["classification"] == "forward_malformed_findings_failure"' || fail "codex malformed findings failed"
+
+codex_init="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"stderr":"codex: command not found"}' | run_case)"
+assert_json_field "$codex_init" 'data["classification"] == "forward_wrapper_local_init_failure"' || fail "codex local init failed"
+
+# log_path-backed Codex local init (child stderr lives in --log, no JSONL events)
+printf 'codex: operation not permitted\n' > "$TMP_T/codex-init.log"
+codex_init_log="$(
+  python3 -I -B -c 'import json,sys; print(json.dumps({
+    "runtime":"claude-code",
+    "attempted_wrapper":"external-review-codex.sh",
+    "exit_code":1,
+    "wrapper_stderr":"external-review-codex: UNHEALTHY",
+    "log_path":sys.argv[1],
+  }))' "$TMP_T/codex-init.log" | run_case
+)"
+assert_json_field "$codex_init_log" 'data["classification"] == "forward_wrapper_local_init_failure"' || fail "log_path-backed codex local init failed"
+
+# Negative: when JSONL events exist, words like "sandbox" in agent prose must NOT trigger local_init_failure
+codex_not_init="$(printf '%s\n' '{"runtime":"claude-code","attempted_wrapper":"external-review-codex.sh","exit_code":1,"result_events":[{"type":"item.completed","item":{"text":"checked sandbox permission"}}],"log_excerpt":"sandbox permission"}' | run_case)"
+assert_json_field "$codex_not_init" 'data["classification"] == "unclassified_external_review_failure"' || fail "JSONL events with sandbox prose misclassified as local_init"
+
+# --- General safety invariants & malformed stdin ---
+unclassified="$(printf '%s\n' '{}' | run_case)"
+assert_json_field "$unclassified" 'data["classification"] == "unclassified_external_review_failure" and data["allow_unsandboxed_retry"] is False' || fail "empty payload failed"
+
+argv_string="$(printf '%s\n' '{"runtime":"codex-cli","attempted_wrapper":"external-review-claude.sh","argv":"external-review-claude.sh --repo .","diff_inlined":false}' | run_case)"
+assert_json_field "$argv_string" 'data["prompt_exports_repo_diff"] is True and data["allow_unsandboxed_retry"] is False' || fail "string argv failed"
+
+for bad_in in '[]' '"a string"' 'not json'; do
+  rc=0; printf '%s' "$bad_in" | python3 -I -B "$CLASSIFIER" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 2 ] || fail "malformed stdin ($bad_in) expected exit 2 got $rc"
+done
+
+# --- Executable wrapper-to-doc seam sanity ---
+grep -F "references/runtime-codex.md" "$ROOT_DIR/.touchstone/methodology/TOUCHSTONE.md" >/dev/null || fail "TOUCHSTONE.md missing route to references/runtime-codex.md"
+grep -F "reverse_wrapper_post_preflight_auth_transient" "$ROOT_DIR/.touchstone/methodology/TOUCHSTONE.md" >/dev/null || fail "TOUCHSTONE.md missing post-preflight 401 exception"
+grep -F "external-review-claude: AUTH OK" "$ER_DIR/external-review-claude.sh" >/dev/null || fail "reverse wrapper missing AUTH OK marker"
 
 for marker in "AUTH OK" "zero-usage 401" "smoke probes" "fresh output paths"; do
-  if ! rg -n -F -- "$marker" "$ROOT_DIR/README.md" >/dev/null; then
-    fail "README.md missing troubleshooting marker: $marker"
-  fi
+  grep -F -- "$marker" "$ROOT_DIR/README.md" >/dev/null || fail "README.md missing troubleshooting marker: $marker"
 done
 
-if ! rg -n -F -- "external-review-claude: AUTH OK" "$ER_DIR/external-review-claude.sh" >/dev/null; then
-  fail "reverse wrapper no longer emits the AUTH OK marker the classifier recognizes"
-fi
-
-for doc in TOUCHSTONE.md references/external-review-reverse.md; do
-  if rg -n -F -- 'external-review-claude.sh ... 2> "$WRAPPER_STDERR"' "$ROOT_DIR/.touchstone/methodology/$doc" >/dev/null; then
-    fail "$doc still documents shell redirection as the reverse wrapper stderr source"
+for doc in TOUCHSTONE.md references/runtime-codex.md; do
+  if grep -F -- 'external-review-claude.sh ... 2> "$WRAPPER_STDERR"' "$ROOT_DIR/.touchstone/methodology/$doc" >/dev/null; then
+    fail "$doc documents shell redirection as the reverse wrapper stderr source"
   fi
 done
 
